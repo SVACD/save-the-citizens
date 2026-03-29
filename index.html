@@ -93,10 +93,14 @@ const BOMB_INTERVAL = 4;
 
 const SAFE_PHASE_DURATION  = 120; // seconds
 const BOMBING_PHASE_DURATION = 180; // seconds
+const DOCK_PROXIMITY = 45; // px from entry midpoint to trigger docking
 
 // ── Canvas ─────────────────────────────────────────────────────────────
 const canvas = document.getElementById('game');
 const ctx    = canvas.getContext('2d');
+const hudTimer  = document.getElementById('hud-timer');
+const hudPass   = document.getElementById('hud-passengers');
+const hudSaved  = document.getElementById('hud-saved');
 
 // ── Input ──────────────────────────────────────────────────────────────
 const keys = new Set();
@@ -195,8 +199,20 @@ function generateCitizens(buildings) {
 }
 
 function generateVehicle() {
+  // Try candidate positions near the safe zone (to the left of it) until we find a clear one
+  const candidates = [
+    { x: 880, y: 1100 }, { x: 780, y: 1100 }, { x: 680, y: 1100 },
+    { x: 880, y: 1000 }, { x: 780, y: 1000 }, { x: 580, y: 1100 },
+    { x: 480, y: 1100 }, { x: 380, y: 1100 }, { x: 280, y: 1100 }
+  ];
+  let spawnX = 880, spawnY = 1100;
+  for (const { x, y } of candidates) {
+    if (!collidesWithWorld(x, y, VEHICLE_W / 2, VEHICLE_H / 2)) {
+      spawnX = x; spawnY = y; break;
+    }
+  }
   return {
-    x: 880, y: 1100,
+    x: spawnX, y: spawnY,
     dir: 'up',
     capacity: Math.floor(Math.random() * 4) + 6, // 6–9
     passengers: [],
@@ -244,7 +260,7 @@ function isNearEntry(vehicle, zone) {
   const approachDir = { top: 'down', bottom: 'up', left: 'right', right: 'left' };
   if (vehicle.dir !== approachDir[zone.entryDir]) return false;
   const { ex, ey } = getEntryMidpoint(zone);
-  return Math.hypot(vehicle.x - ex, vehicle.y - ey) < 45;
+  return Math.hypot(vehicle.x - ex, vehicle.y - ey) < DOCK_PROXIMITY;
 }
 
 // ── Update ─────────────────────────────────────────────────────────────
@@ -278,7 +294,7 @@ function updateVehicle(dt) {
 function updateDocking(dt) {
   const v = state.vehicle;
   // Don't trigger docking while a boarding/unloading animation is in progress
-  if (state.animations.length > 0) {
+  if (state.animations.some(a => a.kind === 'dock')) {
     v.dockTimer = 0;
     v.dockTarget = null;
     return;
@@ -356,24 +372,21 @@ function updatePhase(dt) {
 }
 
 function updateHUD() {
-  const timerEl = document.getElementById('hud-timer');
-  const passEl  = document.getElementById('hud-passengers');
-  const savedEl = document.getElementById('hud-saved');
   const v  = state.vehicle;
   const sc = state.score;
 
   if (state.phase === 'SAFE') {
     const t = Math.max(0, Math.ceil(state.safeTimer));
-    timerEl.textContent = `SAFE: ${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
-    timerEl.style.color = '#fff';
+    hudTimer.textContent = `SAFE: ${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
+    hudTimer.style.color = '#fff';
   } else if (state.phase === 'BOMBING') {
     const t = Math.max(0, Math.ceil(state.bombingTimer));
-    timerEl.textContent = `BOMBING: ${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
-    timerEl.style.color = '#ff4444';
+    hudTimer.textContent = `BOMBING: ${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
+    hudTimer.style.color = '#ff4444';
   }
 
-  passEl.textContent  = `PASSENGERS: ${v.passengers.length}/${v.capacity}`;
-  savedEl.textContent = `SAVED: Adults ${sc.adultsSaved} | Children ${sc.childrenSaved}`;
+  hudPass.textContent  = `PASSENGERS: ${v.passengers.length}/${v.capacity}`;
+  hudSaved.textContent = `SAVED: Adults ${sc.adultsSaved} | Children ${sc.childrenSaved}`;
 }
 
 // ── Actions ────────────────────────────────────────────────────────────
@@ -397,6 +410,7 @@ function boardFromBuilding(building) {
     c.building = null;
     v.passengers.push(c);
     state.animations.push({
+      kind: 'dock',
       citizen: c,
       fromX: c.x, fromY: c.y,
       toX: v.x + (Math.random() - 0.5) * 10,
@@ -417,6 +431,7 @@ function unloadPassengers() {
     state.score.adultsSaved   += c.type === 'adult' ? 1 : 0;
     state.score.childrenSaved += c.type === 'child'  ? 1 : 0;
     state.animations.push({
+      kind: 'dock',
       citizen: c,
       fromX: v.x, fromY: v.y,
       toX: sz.x + 20 + Math.random() * (sz.w - 40),
@@ -477,9 +492,9 @@ function render() {
   ctx.fillStyle = '#fff';
   ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
 
+  renderGrid();
   renderBuildings();
   renderSafeZone();
-  renderGrid();
   renderCitizens();
   renderVehicle();
   renderBombs();
@@ -525,7 +540,9 @@ function renderEntryLine(zone) {
 
 function renderCitizens() {
   state.citizens.forEach(c => {
-    if (c.status === 'dead' || c.status === 'onboard') return;
+    if (c.status === 'dead') return;
+    // Hide onboard citizens only if they are not currently animating
+    if (c.status === 'onboard' && !state.animations.some(a => a.citizen === c)) return;
 
     const size = c.type === 'adult' ? ADULT_SIZE : CHILD_SIZE;
     if (c.status === 'dying') {
@@ -624,19 +641,21 @@ document.getElementById('restart-btn').addEventListener('click', () => {
 
 // ── Game Loop ──────────────────────────────────────────────────────────
 let lastTime = 0;
+let rafHandle = null;
 
 function loop(ts) {
   const dt = Math.min((ts - lastTime) / 1000, 0.05); // cap at 50ms to handle tab-switch spikes
   lastTime = ts;
   update(dt);
   render();
-  requestAnimationFrame(loop);
+  rafHandle = requestAnimationFrame(loop);
 }
 
 function startGame() {
+  if (rafHandle !== null) cancelAnimationFrame(rafHandle);
   initState();
   lastTime = performance.now();
-  requestAnimationFrame(loop);
+  rafHandle = requestAnimationFrame(loop);
 }
 
 startGame();
